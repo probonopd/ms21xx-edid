@@ -6,6 +6,10 @@
 #
 """Change the preferred HDMI input resolution of an MS2109 capture dongle.
 
+MS2130 firmware images can be edited with the offline command only; that
+support was written from public firmware images and has NOT been tested on
+MS2130 hardware yet. The dongle commands work on the MS2109 alone.
+
 Every EEPROM access goes through ms-tools' ms-cli with --no-patch, so no
 code is ever uploaded into the chip. Every write is preceded by two
 identical reads of the current EEPROM (saved as a backup) and a test write
@@ -25,6 +29,13 @@ import tempfile
 VENDOR, PRODUCT = '534D', '2109'
 EEPROM_SIZE = 2048
 EDID_OFFSET = 0x182
+EDID_HEADER = bytes.fromhex('00ffffffffffff00')
+
+# First two bytes of an image. Only these two layouts are known to us: the
+# MS2109 2 KB EEPROM, and the MS2130 image stored in SPI flash (the MS2130
+# EEPROM variants 5aa5/6996 have never been seen, so they are refused).
+MAGIC_MS2109 = b'\xa5\x5a'
+MAGIC_MS2130 = b'\x3c\xc3'
 
 # CEA-861 detailed timing bytes 0..11 and the matching VIC for each mode.
 # Bytes 12..17 (physical size, borders, flags) are kept from the dongle.
@@ -46,25 +57,55 @@ def trailer_offset(img):
     return 0x30 + int.from_bytes(img[2:4], 'big')
 
 
+def chip(img):
+    if img[0:2] == MAGIC_MS2109:
+        return 'MS2109'
+    if img[0:2] == MAGIC_MS2130:
+        return 'MS2130'
+    raise Refused('image magic is %s, expected a55a (MS2109) or 3cc3 (MS2130 flash)'
+                  % img[0:2].hex())
+
+
+def header_sum(img):
+    # The MS2130 leaves its version bytes 0x0c..0x0f out of the header sum.
+    if chip(img) == 'MS2130':
+        return sum(img[2:0x0c]) + sum(img[0x10:0x30])
+    return sum(img[2:0x30])
+
+
+def edid_offset(img):
+    if chip(img) == 'MS2109':
+        return EDID_OFFSET
+    # The MS2130 EDID sits inside the code at a firmware-dependent place.
+    t = trailer_offset(img)
+    hits = []
+    i = img.find(EDID_HEADER, 0x30, t)
+    while i >= 0:
+        hits.append(i)
+        i = img.find(EDID_HEADER, i + 1, t)
+    if len(hits) != 1:
+        raise Refused('expected exactly one EDID header in the code area, found %d' % len(hits))
+    return hits[0]
+
+
 def validate(img):
-    """Raise Refused unless img is a complete, self-consistent MS2109 image."""
-    if len(img) != EEPROM_SIZE:
-        raise Refused('image is %d bytes, expected %d' % (len(img), EEPROM_SIZE))
-    if img[:EEPROM_SIZE // 2] == img[EEPROM_SIZE // 2:]:
-        # A smaller EEPROM reads back wrapped around; writing 2 KB to it would
-        # overwrite its start with the second half.
-        raise Refused('the two halves of the image are identical: EEPROM smaller than 2 KB?')
-    if img[0:2] != b'\xa5\x5a':
-        raise Refused('EEPROM magic is %s, expected a55a' % img[0:2].hex())
+    """Raise Refused unless img is a complete, self-consistent image."""
+    if chip(img) == 'MS2109':
+        if len(img) != EEPROM_SIZE:
+            raise Refused('image is %d bytes, expected %d' % (len(img), EEPROM_SIZE))
+        if img[:EEPROM_SIZE // 2] == img[EEPROM_SIZE // 2:]:
+            # A smaller EEPROM reads back wrapped around; writing 2 KB to it would
+            # overwrite its start with the second half.
+            raise Refused('the two halves of the image are identical: EEPROM smaller than 2 KB?')
     t = trailer_offset(img)
     if t + 4 > len(img):
         raise Refused('code length runs past the end of the image')
-    if img[t:t + 2] != be16(sum(img[2:0x30])) or img[t + 2:t + 4] != be16(sum(img[0x30:t])):
-        raise Refused('EEPROM trailer checksum does not match: damaged or not an MS2109 image')
-    e = EDID_OFFSET
+    if img[t:t + 2] != be16(header_sum(img)) or img[t + 2:t + 4] != be16(sum(img[0x30:t])):
+        raise Refused('trailer checksum does not match: damaged or not an %s image' % chip(img))
+    e = edid_offset(img)
     if e + 256 > t:
         raise Refused('EDID would lie outside the code area')
-    if img[e:e + 8] != bytes.fromhex('00ffffffffffff00'):
+    if img[e:e + 8] != EDID_HEADER:
         raise Refused('no EDID header at 0x%x' % e)
     if sum(img[e:e + 128]) % 256:
         raise Refused('EDID base block checksum is wrong')
@@ -75,9 +116,16 @@ def validate(img):
     svd_positions(img)
 
 
+def require_ms2109(img):
+    """The dongle commands are proven on the MS2109 only."""
+    if chip(img) != 'MS2109':
+        raise Refused('%s images can only be edited with the offline command: this tool has'
+                      ' not been tested on %s hardware' % (chip(img), chip(img)))
+
+
 def svd_positions(img):
     """Return {vic: offset} for VIC 4 and 16 in the CEA video data block."""
-    x = EDID_OFFSET + 128
+    x = edid_offset(img) + 128
     found = {}
     i = x + 4
     end = x + img[x + 2]
@@ -94,27 +142,29 @@ def svd_positions(img):
 
 
 def describe(img):
-    e = EDID_OFFSET
+    e = edid_offset(img)
     b = img[e + 54:e + 72]
     w, h = b[2] | (b[4] & 0xf0) << 4, b[5] | (b[7] & 0xf0) << 4
     clock = (b[0] | b[1] << 8) / 100
     native = [v for v, j in sorted(svd_positions(img).items()) if img[j] & 0x80]
     mode = next((m for m, (t, _) in MODES.items() if bytes(b[:12]) == t), 'other')
-    return 'preferred %dx%d @ %.2f MHz (%s), native VIC %s' % (w, h, clock, mode, native or 'none')
+    return '%s, preferred %dx%d @ %.2f MHz (%s), native VIC %s' % (
+        chip(img), w, h, clock, mode, native or 'none')
 
 
 def set_mode(img, mode):
     timing, native_vic = MODES[mode]
     validate(img)
     out = bytearray(img)
-    e, x = EDID_OFFSET, EDID_OFFSET + 128
+    e = edid_offset(img)
+    x = e + 128
     out[e + 54:e + 66] = timing
     out[e + 127] = -sum(out[e:e + 127]) & 0xff
     for vic, j in svd_positions(out).items():
         out[j] = vic | (0x80 if vic == native_vic else 0)
     out[x + 127] = -sum(out[x:x + 127]) & 0xff
     t = trailer_offset(out)
-    out[t:t + 2] = be16(sum(out[2:0x30]))
+    out[t:t + 2] = be16(header_sum(out))
     out[t + 2:t + 4] = be16(sum(out[0x30:t]))
     validate(bytes(out))
     allowed = set(range(e + 54, e + 66)) | {e + 127, x + 127} | \
@@ -137,12 +187,28 @@ class Dongle:
         self.wrote = False
 
     @staticmethod
+    def ms2130_present():
+        # Public MS2130 firmware uses vendor id 345f; MacroSilicon's 534d is
+        # checked as well so that a stick with either id is recognized.
+        for path in glob.glob('/sys/bus/usb/devices/*/idProduct'):
+            with open(path) as f:
+                if f.read().strip().upper() != '2130':
+                    continue
+            with open(os.path.join(os.path.dirname(path), 'idVendor')) as f:
+                if f.read().strip().upper() in ('345F', '534D'):
+                    return True
+        return False
+
+    @staticmethod
     def find():
         nodes = []
         for path in glob.glob('/sys/class/hidraw/*'):
             with open(os.path.join(path, 'device/uevent')) as f:
                 if 'HID_ID=0003:0000%s:0000%s' % (VENDOR, PRODUCT) in f.read().upper():
                     nodes.append('/dev/' + os.path.basename(path))
+        if not nodes and Dongle.ms2130_present():
+            raise Refused('found an MS2130 (USB product id 2130): this tool has not been tested on MS2130'
+                          ' hardware and does not access it; see README for the offline route')
         if len(nodes) != 1:
             raise Refused('expected exactly one %s:%s dongle, found %d; pass --hidraw'
                           % (VENDOR.lower(), PRODUCT, len(nodes)))
@@ -266,7 +332,8 @@ def main():
     s.add_argument('mode', choices=sorted(MODES))
     r = sub.add_parser('restore', help='write a full EEPROM image saved earlier')
     r.add_argument('image')
-    o = sub.add_parser('offline', help='edit an image file without touching any dongle')
+    o = sub.add_parser('offline', help='edit an MS2109 or MS2130 image file without touching any'
+                       ' dongle (MS2130: untested on hardware)')
     o.add_argument('image')
     o.add_argument('output')
     o.add_argument('mode', choices=sorted(MODES))
@@ -278,6 +345,9 @@ def main():
             with open(args.image, 'rb') as f:
                 img = f.read()
             new = set_mode(img, args.mode)
+            if chip(img) == 'MS2130':
+                print('WARNING: MS2130 support is untested on hardware; check the result before'
+                      ' flashing it (see README).')
             for line in diff(img, new):
                 print('  ' + line)
             with open(args.output, 'xb') as f:
@@ -295,6 +365,7 @@ def main():
         path, digest = save_backup(current, args.backup_dir)
         print('Backup of the current EEPROM: %s (sha256 %s)' % (path, digest))
         validate(current)
+        require_ms2109(current)
 
         if args.cmd == 'info':
             print('%s: %s' % (dongle.hidraw, describe(current)))
@@ -310,6 +381,7 @@ def main():
             with open(args.image, 'rb') as f:
                 new = f.read()
             validate(new)
+            require_ms2109(new)
             if new == current:
                 print('The dongle already holds this image. Nothing to do.')
                 return 0

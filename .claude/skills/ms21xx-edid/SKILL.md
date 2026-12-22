@@ -15,7 +15,7 @@ The tool edits a few EDID bytes in the EEPROM of a USB HDMI capture stick. A mis
 - **Never use ms-cli's write commands directly** for anything the tool can do. The tool adds backups, validation, the stray-byte guard and readback checks.
 - **Never loosen a check** to make a stick pass. A `REFUSED` message is the tool working as designed.
 - **Never commit or attach EEPROM dumps or full EDIDs.** Dumps contain the vendor's code (license unknown), and the EDID contains a serial number. Also never post the user's hostnames, usernames, paths or serials anywhere public.
-- **Never touch MS2130 flash.** It holds the chip's whole firmware: see `CONTRIBUTING.md`.
+- **Never touch MS2130 flash.** It holds the chip's whole firmware: see `CONTRIBUTING.md`. The tool's MS2130 support is `offline` image editing only, and it is **untested on hardware**: say so every time you suggest it, and leave reading and flashing the stick to the user.
 
 ## Setup
 

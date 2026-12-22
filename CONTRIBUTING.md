@@ -155,7 +155,7 @@ Describe any recovery you had to do in your report, so the next person knows.
 | Chip | Notes |
 |---|---|
 | MS2106 | Different EEPROM magic and 2 KB maximum. Supported by ms-tools, not handled here. |
-| MS2130 (USB 3) | Keeps its full firmware in external flash, with its own checksums: ms-tools has a `csum` module for it. Needs a separate code path and much more care: a broken flash image can leave the chip without working firmware. |
+| MS2130 (USB 3) | Keeps its full firmware in external flash, with the EDID inside the code area. The `offline` command edits such images; this is **not tested on hardware**, and the tool deliberately does not read or write MS2130 sticks. A hardware report is the most useful contribution here: the stick's USB ID, which flash tool and firmware version you used, the `offline` output, and whether the stick came up with the new preferred mode after flashing. Leave out the dump itself. Adding read/write support needs its own validated path and much more care: a broken flash image can leave the chip without working firmware. |
 
 Code for these belongs in its own validated path, keyed on the detected chip name.
 
