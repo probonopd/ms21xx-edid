@@ -1,0 +1,327 @@
+#!/usr/bin/env python3
+#
+# Copyright (c) 2026 Simon Peter
+#
+# SPDX-License-Identifier: BSD-2-Clause
+#
+"""Change the preferred HDMI input resolution of an MS2109 capture dongle.
+
+Every EEPROM access goes through ms-tools' ms-cli with --no-patch, so no
+code is ever uploaded into the chip. Every write is preceded by two
+identical reads of the current EEPROM (saved as a backup) and a test write
+of that very backup, and followed by an independent readback.
+"""
+
+import argparse
+import datetime
+import glob
+import hashlib
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+
+VENDOR, PRODUCT = '534D', '2109'
+EEPROM_SIZE = 2048
+EDID_OFFSET = 0x182
+
+# CEA-861 detailed timing bytes 0..11 and the matching VIC for each mode.
+# Bytes 12..17 (physical size, borders, flags) are kept from the dongle.
+MODES = {
+    '720p': (bytes.fromhex('011d007251d01e206e285500'), 4),
+    '1080p': (bytes.fromhex('023a801871382d40582c4500'), 16),
+}
+
+
+class Refused(Exception):
+    pass
+
+
+def be16(value):
+    return (value & 0xffff).to_bytes(2, 'big')
+
+
+def trailer_offset(img):
+    return 0x30 + int.from_bytes(img[2:4], 'big')
+
+
+def validate(img):
+    """Raise Refused unless img is a complete, self-consistent MS2109 image."""
+    if len(img) != EEPROM_SIZE:
+        raise Refused('image is %d bytes, expected %d' % (len(img), EEPROM_SIZE))
+    if img[:EEPROM_SIZE // 2] == img[EEPROM_SIZE // 2:]:
+        # A smaller EEPROM reads back wrapped around; writing 2 KB to it would
+        # overwrite its start with the second half.
+        raise Refused('the two halves of the image are identical: EEPROM smaller than 2 KB?')
+    if img[0:2] != b'\xa5\x5a':
+        raise Refused('EEPROM magic is %s, expected a55a' % img[0:2].hex())
+    t = trailer_offset(img)
+    if t + 4 > len(img):
+        raise Refused('code length runs past the end of the image')
+    if img[t:t + 2] != be16(sum(img[2:0x30])) or img[t + 2:t + 4] != be16(sum(img[0x30:t])):
+        raise Refused('EEPROM trailer checksum does not match: damaged or not an MS2109 image')
+    e = EDID_OFFSET
+    if e + 256 > t:
+        raise Refused('EDID would lie outside the code area')
+    if img[e:e + 8] != bytes.fromhex('00ffffffffffff00'):
+        raise Refused('no EDID header at 0x%x' % e)
+    if sum(img[e:e + 128]) % 256:
+        raise Refused('EDID base block checksum is wrong')
+    if img[e + 126] < 1 or img[e + 128] != 2:
+        raise Refused('no CEA extension block after the EDID')
+    if sum(img[e + 128:e + 256]) % 256:
+        raise Refused('EDID extension block checksum is wrong')
+    svd_positions(img)
+
+
+def svd_positions(img):
+    """Return {vic: offset} for VIC 4 and 16 in the CEA video data block."""
+    x = EDID_OFFSET + 128
+    found = {}
+    i = x + 4
+    end = x + img[x + 2]
+    while i < end:
+        tag, length = img[i] >> 5, img[i] & 31
+        if tag == 2:
+            for j in range(i + 1, i + 1 + length):
+                if img[j] & 0x7f in (4, 16):
+                    found[img[j] & 0x7f] = j
+        i += 1 + length
+    if set(found) != {4, 16}:
+        raise Refused('VIC 4 (720p) and VIC 16 (1080p) are not both listed')
+    return found
+
+
+def describe(img):
+    e = EDID_OFFSET
+    b = img[e + 54:e + 72]
+    w, h = b[2] | (b[4] & 0xf0) << 4, b[5] | (b[7] & 0xf0) << 4
+    clock = (b[0] | b[1] << 8) / 100
+    native = [v for v, j in sorted(svd_positions(img).items()) if img[j] & 0x80]
+    mode = next((m for m, (t, _) in MODES.items() if bytes(b[:12]) == t), 'other')
+    return 'preferred %dx%d @ %.2f MHz (%s), native VIC %s' % (w, h, clock, mode, native or 'none')
+
+
+def set_mode(img, mode):
+    timing, native_vic = MODES[mode]
+    validate(img)
+    out = bytearray(img)
+    e, x = EDID_OFFSET, EDID_OFFSET + 128
+    out[e + 54:e + 66] = timing
+    out[e + 127] = -sum(out[e:e + 127]) & 0xff
+    for vic, j in svd_positions(out).items():
+        out[j] = vic | (0x80 if vic == native_vic else 0)
+    out[x + 127] = -sum(out[x:x + 127]) & 0xff
+    t = trailer_offset(out)
+    out[t:t + 2] = be16(sum(out[2:0x30]))
+    out[t + 2:t + 4] = be16(sum(out[0x30:t]))
+    validate(bytes(out))
+    allowed = set(range(e + 54, e + 66)) | {e + 127, x + 127} | \
+        set(svd_positions(out).values()) | set(range(t, t + 4))
+    stray = [k for k in range(len(out)) if out[k] != img[k] and k not in allowed]
+    if stray:
+        raise Refused('bytes outside the EDID timing, flags and checksums would change: %s'
+                      % ', '.join('0x%x' % k for k in stray))
+    return bytes(out)
+
+
+def diff(old, new):
+    return ['0x%03x  %02x -> %02x' % (k, old[k], new[k]) for k in range(len(old)) if old[k] != new[k]]
+
+
+class Dongle:
+    def __init__(self, ms_cli, hidraw):
+        self.ms_cli = ms_cli
+        self.hidraw = hidraw or self.find()
+        self.wrote = False
+
+    @staticmethod
+    def find():
+        nodes = []
+        for path in glob.glob('/sys/class/hidraw/*'):
+            with open(os.path.join(path, 'device/uevent')) as f:
+                if 'HID_ID=0003:0000%s:0000%s' % (VENDOR, PRODUCT) in f.read().upper():
+                    nodes.append('/dev/' + os.path.basename(path))
+        if len(nodes) != 1:
+            raise Refused('expected exactly one %s:%s dongle, found %d; pass --hidraw'
+                          % (VENDOR.lower(), PRODUCT, len(nodes)))
+        return nodes[0]
+
+    def run(self, *args):
+        cmd = [self.ms_cli, '--no-patch', '--log-level=1', '--raw-path=' + self.hidraw] + list(args)
+        r = subprocess.run(cmd, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        if r.returncode != 0:
+            raise Refused('ms-cli failed: %s\n%s' % (' '.join(cmd), r.stdout + r.stderr))
+        return r.stdout + r.stderr
+
+    def read_once(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, 'eeprom.bin')
+            out = self.run('read', 'EEPROM', '0', '--filename=' + path)
+            # Other MacroSilicon chips share the USB ID but use other layouts.
+            if 'Detected MS2109' not in out:
+                raise Refused('ms-cli did not identify the chip as an MS2109:\n' + out)
+            with open(path, 'rb') as f:
+                return f.read()
+
+    def read(self):
+        """Two reads that must agree, so a flaky USB read never becomes a backup."""
+        a, b = self.read_once(), self.read_once()
+        if a != b:
+            raise Refused('two reads of the EEPROM differ; check the USB connection')
+        return a
+
+    def write(self, img):
+        self.wrote = True
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, 'eeprom.bin')
+            with open(path, 'wb') as f:
+                f.write(img)
+            out = self.run('write-file', '--verify', 'EEPROM', '0', path)
+            if 'Verification OK' not in out:
+                raise Refused('ms-cli did not report a verified write:\n' + out)
+        if self.read() != img:
+            raise Refused('readback after writing differs from the written image')
+
+
+def save_backup(img, directory):
+    """Save img unless an identical, intact backup already exists; return its path."""
+    directory = os.path.abspath(directory)
+    os.makedirs(directory, exist_ok=True)
+    digest = hashlib.sha256(img).hexdigest()
+    for existing in sorted(glob.glob(os.path.join(directory, 'ms2109-eeprom-*.bin'))):
+        with open(existing, 'rb') as f:
+            if hashlib.sha256(f.read()).hexdigest() == digest:
+                return existing, digest
+    stamp = datetime.datetime.now().strftime('%Y%m%d-%H%M%S')
+    n = 0
+    while True:
+        path = os.path.join(directory, 'ms2109-eeprom-%s%s.bin' % (stamp, '-%d' % n if n else ''))
+        try:
+            f = open(path, 'xb')
+            break
+        except FileExistsError:
+            n += 1
+    with f:
+        f.write(img)
+        f.flush()
+        os.fsync(f.fileno())
+    with open(path + '.sha256', 'w') as f:
+        f.write('%s  %s\n' % (digest, os.path.basename(path)))
+        f.flush()
+        os.fsync(f.fileno())
+    with open(path, 'rb') as f:
+        if f.read() != img:
+            raise Refused('backup file does not read back correctly: ' + path)
+    return path, digest
+
+
+def confirm(args, question):
+    if args.yes:
+        return
+    if input(question + ' Type "yes" to continue: ').strip() != 'yes':
+        raise Refused('cancelled')
+
+
+def apply_image(args, dongle, current, new, what):
+    """Prove the write path with the backed-up current image, then write new."""
+    path, digest = save_backup(current, args.backup_dir)
+    print('New image: %s' % describe(new))
+    for line in diff(current, new):
+        print('  ' + line)
+    if args.dry_run:
+        print('Dry run: nothing written.')
+        return
+    confirm(args, 'Write %s to the dongle?' % what)
+    # The stick may have been swapped or changed while we waited for an answer.
+    if dongle.read() != current:
+        raise Refused('the EEPROM changed since it was backed up; run the command again')
+    print('Testing the write path by writing the current EEPROM back unchanged...')
+    dongle.write(current)
+    print('Writing the new image...')
+    dongle.write(new)
+    new_path, _ = save_backup(new, args.backup_dir)
+    print('Backup of the new state: %s' % new_path)
+    print('Done and verified. Unplug and replug the dongle (the chip reads its EEPROM only at'
+          ' power-up), then replug the HDMI cable so the source reads the new EDID.')
+    print('To undo: %s restore %s' % (sys.argv[0], path))
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__.split('\n')[0])
+    p.add_argument('--ms-cli', default=shutil.which('ms-cli') or './ms-cli',
+                   help='path to the ms-tools CLI built with -tags puregohid')
+    p.add_argument('--hidraw', help='HID node of the dongle (default: find it)')
+    p.add_argument('--backup-dir', default='ms2109-backups',
+                   help='where every EEPROM image the tool sees is saved, once per content (default: %(default)s)')
+    p.add_argument('--yes', action='store_true', help='do not ask before writing')
+    p.add_argument('--dry-run', action='store_true', help='do everything except writing')
+    sub = p.add_subparsers(dest='cmd', required=True)
+    sub.add_parser('info', help='show the preferred mode (read-only)')
+    sub.add_parser('backup', help='save the current EEPROM (read-only)')
+    s = sub.add_parser('set', help='make 720p or 1080p the preferred mode')
+    s.add_argument('mode', choices=sorted(MODES))
+    r = sub.add_parser('restore', help='write a full EEPROM image saved earlier')
+    r.add_argument('image')
+    o = sub.add_parser('offline', help='edit an image file without touching any dongle')
+    o.add_argument('image')
+    o.add_argument('output')
+    o.add_argument('mode', choices=sorted(MODES))
+    args = p.parse_args()
+
+    dongle = None
+    try:
+        if args.cmd == 'offline':
+            with open(args.image, 'rb') as f:
+                img = f.read()
+            new = set_mode(img, args.mode)
+            for line in diff(img, new):
+                print('  ' + line)
+            with open(args.output, 'xb') as f:
+                f.write(new)
+            print('%s: %s' % (args.output, describe(new)))
+            return 0
+
+        if os.geteuid() != 0:
+            raise Refused('run as root: the dongle\'s HID node is root-only')
+        if not os.access(args.ms_cli, os.X_OK):
+            raise Refused('ms-cli not found at %s; see README' % args.ms_cli)
+        dongle = Dongle(args.ms_cli, args.hidraw)
+        current = dongle.read()
+        # Saved before validation, so even an image this tool refuses is kept.
+        path, digest = save_backup(current, args.backup_dir)
+        print('Backup of the current EEPROM: %s (sha256 %s)' % (path, digest))
+        validate(current)
+
+        if args.cmd == 'info':
+            print('%s: %s' % (dongle.hidraw, describe(current)))
+        elif args.cmd == 'backup':
+            pass
+        elif args.cmd == 'set':
+            new = set_mode(current, args.mode)
+            if new == current:
+                print('Already %s: %s. Nothing to do.' % (args.mode, describe(current)))
+                return 0
+            apply_image(args, dongle, current, new, args.mode + ' as preferred mode')
+        elif args.cmd == 'restore':
+            with open(args.image, 'rb') as f:
+                new = f.read()
+            validate(new)
+            if new == current:
+                print('The dongle already holds this image. Nothing to do.')
+                return 0
+            apply_image(args, dongle, current, new, args.image)
+    except Refused as e:
+        print('REFUSED: %s' % e, file=sys.stderr)
+        if dongle is not None and dongle.wrote:
+            print('A write was attempted. Restore the backup named above with the restore'
+                  ' command before unplugging the dongle.', file=sys.stderr)
+        else:
+            print('Nothing was written.', file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
