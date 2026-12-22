@@ -218,6 +218,8 @@ def save_backup(img, directory):
 
 
 def confirm(args, question):
+    print('This writes to the dongle\'s EEPROM at your own risk; the authors are not'
+          ' responsible for bricked hardware (see README).')
     if args.yes:
         return
     if input(question + ' Type "yes" to continue: ').strip() != 'yes':

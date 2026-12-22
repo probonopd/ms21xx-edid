@@ -4,6 +4,8 @@ The tool deliberately refuses everything it has not been shown to handle correct
 
 The rule behind every step is to read and understand first, prove offline second, and write last, always with a verified way back.
 
+Whatever you do with your stick is at your own risk: see the disclaimer in [README.md](README.md). The authors are not responsible for bricked hardware.
+
 ## 1. Report a stick read-only first
 
 Everything in this section is read-only. It cannot change the stick.

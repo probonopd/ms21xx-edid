@@ -2,6 +2,12 @@
 
 This tool lets cheap MS2109 HDMI capture dongles ask the source for 1080p instead of 720p. It can switch back at any time, and it is built so that a mistake cannot leave the dongle unusable.
 
+## Disclaimer
+
+**Use at your own risk.** This tool writes to the EEPROM of your hardware. It was tested on one MS2109 stick and is built to refuse anything unexpected, but no software can rule out every failure: a different stick, a USB disconnect during a write, a bug, or a mistake in use.
+
+The authors and contributors are **not responsible for bricked, damaged or misbehaving hardware**, lost data, or any other damage. The software is provided "as is", without warranty of any kind; see [LICENSE](LICENSE). By writing to a device with it, you accept this risk.
+
 ## Why
 
 The common USB 2.0 HDMI capture sticks are built around the MacroSilicon MS2109 chip (USB ID `534d:2109`). They are handy for recording what a computer puts on its HDMI port, including the whole boot from firmware to desktop.
