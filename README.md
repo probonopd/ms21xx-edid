@@ -16,6 +16,8 @@ Many of these sticks ship with an EDID that names **1280x720** as the preferred 
 
 That matters when the capture is supposed to show what a real monitor would show. Mode changes, flicker and black frames during boot depend on the resolution the source chooses. A recording at 720p can therefore look seamless while the same boot on a 1080p monitor does not, and the other way round.
 
+It matters most for capturing the early boot of other devices: PC firmware (UEFI/BIOS setup and vendor logos), bootloaders, single-board computers, game consoles, set-top boxes and the like. These stages read the EDID once and simply use the preferred mode. They offer no way to choose a resolution, and you cannot run a tool on the device to change it. Unlike an operating system, they cannot be configured to send 1080p anyway. So the stick's EDID alone decides whether you record the device's firmware and boot screens the way a 1080p monitor sees them, including any mode switch between firmware, bootloader and kernel.
+
 This tool changes only which mode the stick asks for. Everything else in the stick stays as it was.
 
 ## What it changes
